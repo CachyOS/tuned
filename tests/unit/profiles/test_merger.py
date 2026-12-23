@@ -60,3 +60,24 @@ class MergerTestCase(unittest.TestCase):
 		self.assertEqual(merged_profile.options["test_option"],"test_value3")
 		self.assertIn("net", merged_profile.units)
 		self.assertEqual(merged_profile.units["net"].devices, "em2")
+
+	def test_merge_rotational_inherited_and_overridden(self):
+		merger = Merger()
+		config1 = OrderedDict([
+			("disk", {"type": "disk", "devices": "sd*", "rotational": "1"}),
+		])
+		config2 = OrderedDict([
+			("disk", {"devices": "sd*"}),
+		])
+		config3 = OrderedDict([
+			("disk", {"devices": "sd*", "rotational": "0"}),
+		])
+		profile1 = Profile('test_profile1', config1)
+		profile2 = Profile('test_profile2', config2)
+		profile3 = Profile('test_profile3', config3)
+
+		merged = merger.merge([profile1, profile2])
+		self.assertEqual(merged.units["disk"].rotational, "1")
+
+		merged = merger.merge([profile1, profile3])
+		self.assertEqual(merged.units["disk"].rotational, "0")
