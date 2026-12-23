@@ -4,6 +4,7 @@ except ImportError:
 	from collections import Mapping
 import tempfile
 import unittest
+from unittest import mock
 
 from tuned.monitors.repository import Repository
 import tuned.plugins.decorators as decorators
@@ -84,6 +85,65 @@ class PluginBaseTestCase(unittest.TestCase):
 
 		self.assertEqual(self._plugin._get_matching_devices(\
 			instance,[device1,device2,device3]),set(['device1','device2']))
+
+	def test_get_matching_devices_rotational_expression(self):
+		instance = self._plugin.create_instance(\
+			'rotational_instance',0,'sd*',None,'test','test',\
+			{'default_option1':'default_value2'}, rotational='1')
+
+		rotational_files = {
+			'/sys/block/sda/queue/rotational': '1\n',
+			'/sys/block/sdb/queue/rotational': '0\n',
+		}
+		with mock.patch('tuned.plugins.base.os.path.exists', side_effect=lambda path: path in rotational_files):
+			with mock.patch.object(self._plugin._cmd, 'read_file', side_effect=lambda path, *args, **kwargs: rotational_files[path]):
+				self.assertEqual(self._plugin._get_matching_devices(instance,\
+					['sda','sdb','sdc','sdd']), set(['sda']))
+
+		instance_zero = self._plugin.create_instance(\
+			'rotational_zero_instance',0,'sd*',None,'test','test',\
+			{'default_option1':'default_value2'}, rotational='0')
+		with mock.patch('tuned.plugins.base.os.path.exists', side_effect=lambda path: path in rotational_files):
+			with mock.patch.object(self._plugin._cmd, 'read_file', side_effect=lambda path, *args, **kwargs: rotational_files[path]):
+				self.assertEqual(self._plugin._get_matching_devices(instance_zero,\
+					['sda','sdb','sdc','sdd']), set(['sdb']))
+
+	def test_get_matching_devices_rotational_udev_regex(self):
+		instance = self._plugin.create_instance(\
+			'rotational_udev_instance',0,'','device[1-3]','test','test',\
+			{'default_option1':'default_value2'}, rotational='1')
+
+		device1 = DummyDevice('device1',{'name':'device1'})
+		device2 = DummyDevice('device2',{'name':'device2'})
+		device3 = DummyDevice('device3',{'name':'device3'})
+
+		rotational_files = {
+			'/sys/block/device1/queue/rotational': '1',
+			'/sys/block/device2/queue/rotational': '0',
+		}
+		with mock.patch('tuned.plugins.base.os.path.exists', side_effect=lambda path: path in rotational_files):
+			with mock.patch.object(self._plugin._cmd, 'read_file', side_effect=lambda path, *args, **kwargs: rotational_files[path]):
+				self.assertEqual(self._plugin._get_matching_devices(instance,\
+					[device1,device2,device3]), set(['device1']))
+
+	def test_get_matching_devices_rotational_variable(self):
+		variables = profiles.variables.Variables()
+		variables.add_from_cfg({'rotational_filter': '1'})
+		plugin = DummyPlugin(monitors_repository, storage_factory,\
+			hardware_inventory, device_matcher, device_matcher_udev,\
+			plugin_instance_factory, None, variables)
+		instance = plugin.create_instance(\
+			'rotational_variable_instance',0,'vd*',None,'test','test',\
+			{'default_option1':'default_value2'}, rotational='${rotational_filter} ')
+
+		rotational_files = {
+			'/sys/block/vda/queue/rotational': '1',
+			'/sys/block/vdb/queue/rotational': '0',
+		}
+		with mock.patch('tuned.plugins.base.os.path.exists', side_effect=lambda path: path in rotational_files):
+			with mock.patch.object(plugin._cmd, 'read_file', side_effect=lambda path, *args, **kwargs: rotational_files[path]):
+				self.assertEqual(plugin._get_matching_devices(instance,\
+					['vda','vdb']), set(['vda']))
 
 	def test_autoregister_commands(self):
 		self._commands_plugin._autoregister_commands()
