@@ -216,26 +216,6 @@ class VideoPlugin(base.Plugin):
 		fname = self._files(device)["panel_power_savings"]
 		return self._cmd.read_file(fname, no_error=ignore_missing).strip()
 
-	@command_set("dpm_perf_level", per_device=True)
-	def _set_dpm_perf_level(self, value, device, instance, sim, remove):
-		"""Set power_dpm_force_performance_level for amdgpu devices"""
-		sys_files = self._files(device)
-		if not os.path.exists(sys_files["dpm_perf_level"]):
-			log.debug("dpm_perf_level is not supported on '%s'" % device)
-			return None
-		value = value.strip()
-		if value not in self._DPM_PERF_LEVELS:
-			log.warning("Invalid value '%s' for dpm_perf_level on '%s'. "
-				"Valid values: %s" % (value, device, self._DPM_PERF_LEVELS_STR))
-			return None
-		if not sim:
-			log.info("Setting dpm_perf_level to '%s' on '%s'" % (value, device))
-			if not self._cmd.write_to_file(sys_files["dpm_perf_level"], value,
-					no_error=[errno.ENOENT] if remove else False):
-				return None
-		return value
-
-	@command_get("dpm_perf_level")
 	def _get_dpm_perf_level(self, device, instance, ignore_missing=False):
 		"""Get the current power_dpm_force_performance_level value"""
 		sys_files = self._files(device)
@@ -243,3 +223,79 @@ class VideoPlugin(base.Plugin):
 			log.debug("dpm_perf_level is not supported on '%s'" % device)
 			return None
 		return self._cmd.read_file(sys_files["dpm_perf_level"], no_error=ignore_missing).strip()
+
+	def _dpm_cards(self, devices):
+		return sorted(set(device.split("-", 1)[0] for device in devices))
+
+	@command_custom("dpm_perf_level", per_device=False)
+	def _dpm_perf_level(self, enabling, value, verify, ignore_missing, instance):
+		"""Apply, verify or restore dpm_perf_level once per GPU card.
+
+		power_dpm_force_performance_level is a PCI device attribute shared
+		by all DRM connectors of a card, so saving it per connector would
+		store the already updated value for every connector after the
+		first one and corrupt rollback.
+		"""
+		if verify:
+			value = str(value).strip()
+			if value not in self._DPM_PERF_LEVELS:
+				log.warning("Invalid value '%s' for dpm_perf_level. "
+					"Valid values: %s" % (value, self._DPM_PERF_LEVELS_STR))
+				return None
+			cards = self._dpm_cards(instance.processed_devices)
+			if not cards:
+				return True
+			ret = True
+			for card in cards:
+				path = self._files(card)["dpm_perf_level"]
+				if not os.path.exists(path):
+					log.debug("dpm_perf_level is not supported on '%s'" % card)
+					continue
+				current_value = self._get_dpm_perf_level(card, instance,
+					ignore_missing=ignore_missing)
+				if self._verify_value("dpm_perf_level", value, current_value,
+						ignore_missing, device=card) == False:
+					ret = False
+			return ret
+
+		if enabling:
+			value = str(value).strip()
+			if value not in self._DPM_PERF_LEVELS:
+				log.warning("Invalid value '%s' for dpm_perf_level. "
+					"Valid values: %s" % (value, self._DPM_PERF_LEVELS_STR))
+				return None
+			cards = self._dpm_cards(instance.assigned_devices)
+			if not cards:
+				return None
+			command = self._commands["dpm_perf_level"]
+			saved_cards = []
+			for card in cards:
+				path = self._files(card)["dpm_perf_level"]
+				if not os.path.exists(path):
+					log.debug("dpm_perf_level is not supported on '%s'" % card)
+					continue
+				current_value = self._get_dpm_perf_level(card, instance,
+					ignore_missing=True)
+				if current_value:
+					self._storage_set(instance, command, current_value, card)
+					saved_cards.append(card)
+				log.info("Setting dpm_perf_level to '%s' on '%s'" % (value, card))
+				self._cmd.write_to_file(path, value, no_error=[errno.ENOENT])
+			if saved_cards:
+				self._storage_set(instance, command, saved_cards, "__cards__")
+			return None
+
+		# cleanup / rollback
+		command = self._commands["dpm_perf_level"]
+		cards = set(self._dpm_cards(instance.processed_devices))
+		saved_cards = self._storage_get(instance, command, "__cards__")
+		if saved_cards:
+			cards.update(saved_cards)
+		for card in sorted(cards):
+			old_value = self._storage_get(instance, command, card)
+			if old_value is not None:
+				self._cmd.write_to_file(self._files(card)["dpm_perf_level"],
+					old_value, no_error=[errno.ENOENT])
+			self._storage_unset(instance, command, card)
+		self._storage_unset(instance, command, "__cards__")
+		return None
