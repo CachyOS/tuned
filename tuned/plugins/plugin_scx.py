@@ -108,6 +108,27 @@ class ScxPlugin(base.Plugin):
 			return False
 		return True
 
+	def _is_no_scheduler(self, name):
+		return str(name).strip().lower() in ("none", "", "unknown")
+
+	def _profile_scheduler(self, instance):
+		sched = instance.options.get("scheduler", None)
+		if sched is None:
+			return None
+		sched = str(sched)
+		if self._variables is not None:
+			sched = self._variables.expand(sched)
+		return sched.strip().lower()
+
+	def _stop_scheduler(self, iface, sim):
+		if not sim:
+			log.info("scx: stopping scheduler")
+			try:
+				iface.StopScheduler()
+			except Exception as e:
+				log.warning("scx: failed to stop scheduler: %s" % e)
+		return "none"
+
 	@command_set("scheduler")
 	def _set_scheduler(self, value, instance, sim, remove):
 		if value is None:
@@ -124,15 +145,9 @@ class ScxPlugin(base.Plugin):
 		#     Mode is read from instance.options["mode"].
 		#   - Encoded "name:mode_num" saved by _get_scheduler and passed
 		#     back by the framework during cleanup/restore.
-		#   - "none" sentinel meaning no scheduler was running.
-		if value.lower() in ("none", ""):
-			if not sim:
-				log.info("scx: stopping scheduler")
-				try:
-					iface.StopScheduler()
-				except Exception as e:
-					log.warning("scx: failed to stop scheduler: %s" % e)
-			return "none"
+		#   - "none"/""/"unknown" sentinel meaning no scheduler was running.
+		if self._is_no_scheduler(value):
+			return self._stop_scheduler(iface, sim)
 
 		if ":" in value:
 			# Encoded format from framework restore: "name:mode_num"
@@ -148,13 +163,18 @@ class ScxPlugin(base.Plugin):
 			mode_opt = instance.options.get("mode", "auto")
 			if mode_opt is None:
 				mode_opt = "auto"
-			mode_opt = self._variables.expand(str(mode_opt))
+			mode_opt = str(mode_opt)
+			if self._variables is not None:
+				mode_opt = self._variables.expand(mode_opt)
 			mode_str = mode_opt.strip().lower()
 			mode_num = MODE_MAP.get(mode_str)
 			if mode_num is None:
 				log.warning("scx: invalid mode '%s', expected one of: %s"
 						% (mode_str, ", ".join(sorted(MODE_MAP.keys()))))
 				return None
+
+		if self._is_no_scheduler(sched_name):
+			return self._stop_scheduler(iface, sim)
 
 		if not self._validate_scheduler(proxy, sched_name):
 			return None
@@ -175,20 +195,24 @@ class ScxPlugin(base.Plugin):
 		if proxy is None:
 			return None
 		current = _get_property(proxy, "CurrentScheduler")
-		if current and str(current):
-			mode_val = _get_property(proxy, "SchedulerMode")
-			mode_num = int(mode_val) if mode_val is not None else 0
-			return "%s:%d" % (str(current), mode_num)
-		return "none"
+		if current is None:
+			return None
+		# scx_loader documents "unknown" when no scheduler is running.
+		if self._is_no_scheduler(current):
+			return "none"
+		mode_val = _get_property(proxy, "SchedulerMode")
+		mode_num = int(mode_val) if mode_val is not None else 0
+		return "%s:%d" % (str(current).strip(), mode_num)
 
 	@command_set("mode")
 	def _set_mode(self, value, instance, sim, remove):
-		# Mode is applied together with the scheduler in _set_scheduler.
-		# This handler validates the value and returns None when
-		# scx_loader is absent so that verification is skipped.
 		if value is None:
 			return None
-		proxy, _ = _get_dbus_proxy()
+		# When the profile specifies "scheduler", _set_scheduler() applies
+		# scheduler and mode atomically; mode must not touch D-Bus or storage.
+		if self._profile_scheduler(instance) is not None:
+			return None
+		proxy, iface = _get_dbus_proxy()
 		if proxy is None:
 			return None
 		value = str(value).strip().lower()
@@ -197,12 +221,30 @@ class ScxPlugin(base.Plugin):
 				log.warning("scx: invalid mode '%s', expected one of: %s"
 						% (value, ", ".join(sorted(MODE_MAP.keys()))))
 			return None
+		current = _get_property(proxy, "CurrentScheduler")
+		if current is None or self._is_no_scheduler(current):
+			if not sim:
+				log.info("scx: no running scheduler, not changing mode to '%s'" % value)
+			return None
+		if not sim:
+			log.info("scx: switching scheduler '%s' to mode '%s'" % (current, value))
+			try:
+				iface.SwitchScheduler(str(current).strip(), MODE_MAP[value])
+			except Exception as e:
+				log.warning("scx: failed to switch scheduler mode: %s" % e)
+				return None
 		return value
 
 	@command_get("mode")
 	def _get_mode(self, instance):
+		# With a scheduler configured, mode is managed by _set_scheduler().
+		if self._profile_scheduler(instance) is not None:
+			return None
 		proxy, _ = _get_dbus_proxy()
 		if proxy is None:
+			return None
+		current = _get_property(proxy, "CurrentScheduler")
+		if current is None or self._is_no_scheduler(current):
 			return None
 		mode_val = _get_property(proxy, "SchedulerMode")
 		if mode_val is not None:
